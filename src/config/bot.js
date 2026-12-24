@@ -24,7 +24,7 @@ export const botConfig = {
     activities: [
       {
         name: "Watching TL2 best rivals clan", // required by Discord API, not shown in the client
-        state: "watching TL2",     // this is what people actually see
+        state: "Made by @Adi.net",     // this is what people actually see
         type: 3,               // Custom
       },
     ],
