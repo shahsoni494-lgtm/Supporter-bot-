@@ -36,7 +36,12 @@ const COMMAND_ERROR_SUBTYPES = {
   greroll: 'giveaway_failed',
 };
 
-const APPLICATION_BUTTON_PREFIXES = ['apply_mode_dm:', 'apply_mode_channel:', 'apply_cancel:'];
+const APPLICATION_BUTTON_PREFIXES = [
+  'apply_mode_dm:',
+  'apply_mode_channel:',
+  'apply_cancel:',
+  'app_review_',
+];
 
 function withTraceContext(context = {}, traceContext = {}) {
   return {
@@ -364,6 +369,19 @@ export default {
             }, interactionTraceContext));
           }
         } else if (interaction.isModalSubmit()) {
+          if (interaction.customId.startsWith('app_review_modal:')) {
+            try {
+              await applicationSystem.execute(interaction, client);
+            } catch (error) {
+              await handleInteractionError(interaction, error, withTraceContext({
+                type: 'modal',
+                customId: interaction.customId,
+                handler: 'applicationSystem'
+              }, interactionTraceContext));
+            }
+            return;
+          }
+
           if (
             interaction.customId.startsWith('app_review_')
             || interaction.customId.startsWith('jtc_')
