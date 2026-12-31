@@ -4,14 +4,23 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
   ChannelType,
   PermissionFlagsBits,
 } from 'discord.js';
-import { getAppRoles, getGuildConfig } from '../utils/appDb.js';
+import {
+  getAppRoles,
+  getGuildConfig,
+  createSubmission,
+  setSubmissionLogMessage,
+  getSubmissionById,
+  updateSubmissionStatus,
+  getUserSubmissionHistory,
+} from '../utils/appDb.js';
 
-// Tracks active applications per user: userId -> { guildId, roleId, mode, channelId, step, answers }
 const activeApps = new Map();
-// Simple counter per guild for apply-channel-1, apply-channel-2...
 const channelCounters = new Map();
 
 function getNextChannelNumber(guild) {
@@ -28,13 +37,153 @@ function getNextChannelNumber(guild) {
   return next;
 }
 
+function formatRelativeDuration(ms) {
+  if (!ms || ms < 0) return 'just now';
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  const days = Math.floor(hr / 24);
+  if (days < 30) return `${days} day${days === 1 ? '' : 's'} ago`;
+  const months = Math.floor(days / 30);
+  return `${months} month${months === 1 ? '' : 's'} ago`;
+}
+
+function buildSubmissionEmbed(sub, memberJoinedAt = null) {
+  const statusColor =
+    sub.status === 'accepted' ? 0x57f287 : sub.status === 'declined' ? 0xed4245 : 0xf4a261;
+  const statusTitle =
+    sub.status === 'accepted'
+      ? 'Application Accepted'
+      : sub.status === 'declined'
+        ? 'Application Declined'
+        : 'Application Submitted';
+
+  const questions = Array.isArray(sub.questions) ? sub.questions : [];
+  const answers = Array.isArray(sub.answers) ? sub.answers : [];
+
+  const qaBlock = questions
+    .map((q, i) => `**${i + 1}. ${q}**\n${answers[i] || 'No answer'}`)
+    .join('\n\n')
+    .slice(0, 3200);
+
+  const joinedTs = memberJoinedAt || sub.joined_at;
+  const joinedText = joinedTs ? formatRelativeDuration(Date.now() - Number(joinedTs)) : 'Unknown';
+  const submittedTs = Math.floor(new Date(sub.created_at).getTime() / 1000);
+
+  const statsBlock = [
+    '**Submission stats**',
+    `UserId:\n\`${sub.applicant_id}\``,
+    `Username: \`${sub.applicant_tag}\``,
+    `User: <@${sub.applicant_id}>`,
+    `Duration: \`${sub.duration_sec || 0}s\``,
+    `Joined guild \`${joinedText}\``,
+    `Submitted: <t:${submittedTs}:R>`,
+    sub.status !== 'pending' ? `Status: **${sub.status.toUpperCase()}** (<@${sub.reviewed_by}>)` : null,
+    sub.reason ? `Reason: *${sub.reason}*` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const embed = new EmbedBuilder()
+    .setColor(statusColor)
+    .setAuthor({ name: `${sub.applicant_tag}'s '${sub.role_name}' ${statusTitle}` })
+    .setDescription(`${qaBlock}\n\n${statsBlock}`)
+    .setFooter({ text: `Submission id: ${sub.id}` })
+    .setTimestamp(new Date(sub.created_at));
+
+  if (sub.applicant_avatar) {
+    embed.setThumbnail(sub.applicant_avatar);
+  }
+
+  return embed;
+}
+
+function buildReviewRows(submissionId, applicantId, disabled = false) {
+  const row1 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`app_review_accept:${submissionId}`)
+      .setLabel('Accept')
+      .setStyle(ButtonStyle.Success)
+      .setDisabled(disabled),
+    new ButtonBuilder()
+      .setCustomId(`app_review_deny:${submissionId}`)
+      .setLabel('Deny')
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(disabled),
+    new ButtonBuilder()
+      .setCustomId(`app_review_accept_reason:${submissionId}`)
+      .setLabel('Accept with reason')
+      .setStyle(ButtonStyle.Success)
+      .setDisabled(disabled)
+  );
+
+  const row2 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`app_review_deny_reason:${submissionId}`)
+      .setLabel('Deny with reason')
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(disabled)
+  );
+
+  const row3 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`app_review_history:${applicantId}`)
+      .setLabel('History')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(`app_review_ticket:${applicantId}`)
+      .setLabel('Open ticket with user')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  return [row1, row2, row3];
+}
+
+async function applyReviewDecision(interaction, submissionId, decision, reason = null) {
+  const sub = await getSubmissionById(submissionId);
+  if (!sub) {
+    return interaction.reply({ content: 'Submission not found.', ephemeral: true });
+  }
+
+  const updated = await updateSubmissionStatus(sub.id, decision, interaction.user.id, reason);
+  const member = await interaction.guild.members.fetch(sub.applicant_id).catch(() => null);
+
+  const updatedEmbed = buildSubmissionEmbed(updated, member?.joinedTimestamp || null);
+  await interaction.message.edit({
+    embeds: [updatedEmbed],
+    components: buildReviewRows(sub.id, sub.applicant_id, true),
+  }).catch(() => {});
+
+  if (member) {
+    const dmMsg =
+      decision === 'accepted'
+        ? `Your **${sub.role_name}** application in **${interaction.guild.name}** was **accepted**!${reason ? `\nReason: ${reason}` : ''}`
+        : `Your **${sub.role_name}** application in **${interaction.guild.name}** was **declined**.${reason ? `\nReason: ${reason}` : ''}`;
+    await member.send(dmMsg).catch(() => {});
+  }
+
+  const label = decision === 'accepted' ? 'accepted' : 'declined';
+  if (interaction.deferred || interaction.replied) {
+    return interaction.editReply({ content: `Application \`${sub.id}\` marked as **${label}**.` });
+  }
+  return interaction.reply({ content: `Application \`${sub.id}\` marked as **${label}**.`, ephemeral: true });
+}
+
 export default {
   name: Events.InteractionCreate,
   async execute(interaction) {
-    // 1. User picked a role from the Application Panel dropdown
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('app_review_modal:')) {
+      const [, decision, submissionId] = interaction.customId.split(':');
+      const reason = interaction.fields.getTextInputValue('review_reason')?.trim() || null;
+      await interaction.deferReply({ ephemeral: true });
+      return applyReviewDecision(interaction, submissionId, decision, reason);
+    }
+
     if (interaction.isStringSelectMenu() && interaction.customId === 'apply_role_select') {
       const roleId = interaction.values[0];
-
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
           .setCustomId(`apply_mode_dm:${roleId}`)
@@ -54,21 +203,121 @@ export default {
       );
 
       return interaction.reply({
-        content: 'Where would you like to complete your application?\n*(You can cancel anytime by clicking Cancel or typing `cancel`.)*',
+        content:
+          'Where would you like to complete your application?\n*(You can cancel anytime by clicking Cancel or typing `cancel`.)*',
         components: [row],
         ephemeral: true,
       });
     }
 
-    // Only handle our apply buttons below
     if (!interaction.isButton()) return;
+
+    if (interaction.customId.startsWith('app_review_')) {
+      const [action, targetId] = interaction.customId.split(':');
+
+      if (action === 'app_review_accept') {
+        await interaction.deferReply({ ephemeral: true });
+        return applyReviewDecision(interaction, targetId, 'accepted', null);
+      }
+
+      if (action === 'app_review_deny') {
+        await interaction.deferReply({ ephemeral: true });
+        return applyReviewDecision(interaction, targetId, 'declined', null);
+      }
+
+      if (action === 'app_review_accept_reason' || action === 'app_review_deny_reason') {
+        const decision = action === 'app_review_accept_reason' ? 'accepted' : 'declined';
+        const modal = new ModalBuilder()
+          .setCustomId(`app_review_modal:${decision}:${targetId}`)
+          .setTitle(decision === 'accepted' ? 'Accept with Reason' : 'Deny with Reason');
+
+        const input = new TextInputBuilder()
+          .setCustomId('review_reason')
+          .setLabel('Reason for the applicant')
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(true)
+          .setMaxLength(500);
+
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+        return interaction.showModal(modal);
+      }
+
+      if (action === 'app_review_history') {
+        const history = await getUserSubmissionHistory(interaction.guild.id, targetId, 10);
+        if (!history.length) {
+          return interaction.reply({ content: 'No previous applications found for this user.', ephemeral: true });
+        }
+        const lines = history.map((h, i) => {
+          const ts = Math.floor(new Date(h.created_at).getTime() / 1000);
+          return `**${i + 1}.** ${h.role_name} — **${h.status.toUpperCase()}** (<t:${ts}:R>) \`${h.id}\``;
+        });
+        return interaction.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0x5865f2)
+              .setTitle('Application History')
+              .setDescription(lines.join('\n')),
+          ],
+          ephemeral: true,
+        });
+      }
+
+      if (action === 'app_review_ticket') {
+        const config = await getGuildConfig(interaction.guild.id);
+        const num = getNextChannelNumber(interaction.guild);
+        const overwrites = [
+          { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+          {
+            id: targetId,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+            ],
+          },
+          {
+            id: interaction.user.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+            ],
+          },
+          {
+            id: interaction.client.user.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ManageChannels,
+            ],
+          },
+        ];
+        if (config?.staff_role_id) {
+          overwrites.push({
+            id: config.staff_role_id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+            ],
+          });
+        }
+        const ticketChannel = await interaction.guild.channels.create({
+          name: `apply-ticket-${num}`,
+          type: ChannelType.GuildText,
+          permissionOverwrites: overwrites,
+        });
+        await ticketChannel.send(`<@${targetId}> <@${interaction.user.id}> Staff opened a follow-up ticket regarding your application.`);
+        return interaction.reply({ content: `Opened ticket: ${ticketChannel}`, ephemeral: true });
+      }
+    }
+
     if (!interaction.customId.startsWith('apply_')) return;
 
     const [action, roleId] = interaction.customId.split(':');
     const userId = interaction.user.id;
     const guild = interaction.guild;
 
-    // 2. Cancel button (works both before starting and mid-application)
     if (action === 'apply_cancel') {
       const session = activeApps.get(userId);
       activeApps.delete(userId);
@@ -80,15 +329,11 @@ export default {
         return;
       }
 
-      return interaction.update({
-        content: 'Application cancelled.',
-        components: [],
-      }).catch(() =>
-        interaction.reply({ content: 'Application cancelled.', ephemeral: true })
-      );
+      return interaction
+        .update({ content: 'Application cancelled.', components: [] })
+        .catch(() => interaction.reply({ content: 'Application cancelled.', ephemeral: true }));
     }
 
-    // Prevent starting a second application while one is already active
     if (activeApps.has(userId)) {
       return interaction.reply({
         content: 'You already have an active application! Type `cancel` or use the Cancel button first.',
@@ -96,7 +341,6 @@ export default {
       });
     }
 
-    // Fetch role & questions from Postgres
     await interaction.deferUpdate();
     const roles = await getAppRoles(guild.id);
     const roleData = roles.find((r) => String(r.id) === String(roleId));
@@ -109,6 +353,7 @@ export default {
     }
 
     const config = await getGuildConfig(guild.id);
+    const member = await guild.members.fetch(userId).catch(() => null);
     const cancelRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId(`apply_cancel:${roleId}`)
@@ -116,7 +361,6 @@ export default {
         .setStyle(ButtonStyle.Danger)
     );
 
-    // 3. Start in DM
     if (action === 'apply_mode_dm') {
       try {
         const dm = await interaction.user.createDM();
@@ -128,12 +372,15 @@ export default {
           logChannelId: config?.log_channel_id || null,
           mode: 'dm',
           channelId: dm.id,
+          startedAt: Date.now(),
+          joinedAt: member?.joinedTimestamp || null,
           step: 0,
           answers: [],
         };
         activeApps.set(userId, session);
 
         await dm.send({
+          content: `<@${userId}>`,
           embeds: [
             new EmbedBuilder()
               .setColor(0x5865f2)
@@ -143,11 +390,7 @@ export default {
           components: [cancelRow],
         });
 
-        await interaction.editReply({
-          content: 'Check your **DMs** to start your application!',
-          components: [],
-        });
-
+        await interaction.editReply({ content: 'Check your **DMs** to start your application!', components: [] });
         listenForAnswers(interaction, dm, session);
       } catch {
         activeApps.delete(userId);
@@ -159,14 +402,10 @@ export default {
       return;
     }
 
-    // 4. Start in a Private Channel (apply-channel-1, apply-channel-2, ...)
     if (action === 'apply_mode_channel') {
       const num = getNextChannelNumber(guild);
       const overwrites = [
-        {
-          id: guild.roles.everyone.id,
-          deny: [PermissionFlagsBits.ViewChannel],
-        },
+        { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
         {
           id: userId,
           allow: [
@@ -184,7 +423,6 @@ export default {
           ],
         },
       ];
-
       if (config?.staff_role_id) {
         overwrites.push({
           id: config.staff_role_id,
@@ -210,6 +448,8 @@ export default {
         logChannelId: config?.log_channel_id || null,
         mode: 'channel',
         channelId: appChannel.id,
+        startedAt: Date.now(),
+        joinedAt: member?.joinedTimestamp || null,
         step: 0,
         answers: [],
       };
@@ -240,7 +480,7 @@ function listenForAnswers(interaction, targetChannel, session) {
   const userId = interaction.user.id;
   const collector = targetChannel.createMessageCollector({
     filter: (m) => m.author.id === userId,
-    time: 1000 * 60 * 30, // 30 minutes
+    time: 1000 * 60 * 30,
   });
 
   collector.on('collect', async (msg) => {
@@ -271,25 +511,34 @@ function listenForAnswers(interaction, targetChannel, session) {
       return;
     }
 
-    // Finished all questions
     collector.stop('completed');
     activeApps.delete(userId);
 
-    const summaryEmbed = new EmbedBuilder()
-      .setColor(0x57f287)
-      .setTitle(`New ${active.roleName} Application`)
-      .setAuthor({ name: interaction.user.tag, iconURL: interaction.user.displayAvatarURL() })
-      .addFields(
-        active.questions.map((q, i) => ({
-          name: q.slice(0, 256),
-          value: (active.answers[i] || 'No answer').slice(0, 1024),
-        }))
-      )
-      .setTimestamp();
+    const durationSec = Math.max(1, Math.round((Date.now() - (active.startedAt || Date.now())) / 1000));
+    const sub = await createSubmission({
+      guildId: active.guildId,
+      roleId: active.roleId,
+      roleName: active.roleName,
+      applicantId: interaction.user.id,
+      applicantTag: interaction.user.username,
+      applicantAvatar: interaction.user.displayAvatarURL(),
+      mode: active.mode,
+      channelId: active.channelId,
+      questions: active.questions,
+      answers: active.answers,
+      durationSec,
+      joinedAt: active.joinedAt,
+    });
 
     if (active.logChannelId) {
       const logChannel = interaction.guild.channels.cache.get(active.logChannelId);
-      if (logChannel) await logChannel.send({ embeds: [summaryEmbed] });
+      if (logChannel) {
+        const sent = await logChannel.send({
+          embeds: [buildSubmissionEmbed(sub, active.joinedAt)],
+          components: buildReviewRows(sub.id, interaction.user.id, false),
+        });
+        await setSubmissionLogMessage(sub.id, sent.id);
+      }
     }
 
     await targetChannel.send('Your application has been submitted! Thank you.');
@@ -307,4 +556,8 @@ function listenForAnswers(interaction, targetChannel, session) {
       }
     }
   });
+}
+
+export async function handleApplicationMessage() {
+  // Handled by per-application message collectors inside applicationSystem.js
 }
