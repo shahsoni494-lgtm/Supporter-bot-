@@ -3,7 +3,7 @@ import { initAppTables, setGuildConfig } from '../../utils/appDb.js';
 
 export default {
   data: new SlashCommandBuilder()
-    .setName('setup')
+    .setName('application-setup')
     .setDescription('Set the staff role and review log channel for applications')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .addRoleOption(opt =>
