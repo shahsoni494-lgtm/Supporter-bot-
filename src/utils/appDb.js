@@ -49,6 +49,7 @@ export async function initAppTables() {
 }
 
 export async function setGuildConfig(guildId, staffRoleId, logChannelId) {
+  await initAppTables();
   await pool.query(
     `
       INSERT INTO app_guild_config (guild_id, staff_role_id, log_channel_id)
@@ -62,7 +63,17 @@ export async function setGuildConfig(guildId, staffRoleId, logChannelId) {
   );
 }
 
+export async function getGuildConfig(guildId) {
+  await initAppTables();
+  const res = await pool.query(
+    `SELECT staff_role_id, log_channel_id FROM app_guild_config WHERE guild_id = $1`,
+    [guildId]
+  );
+  return res.rows[0] || null;
+}
+
 export async function upsertAppRole(guildId, roleName, description, emoji, questions) {
+  await initAppTables();
   await pool.query(
     `
       INSERT INTO app_roles (guild_id, role_name, description, emoji, questions)
@@ -78,6 +89,7 @@ export async function upsertAppRole(guildId, roleName, description, emoji, quest
 }
 
 export async function getAppRoles(guildId) {
+  await initAppTables();
   const res = await pool.query(
     `SELECT id, role_name, description, emoji, questions FROM app_roles WHERE guild_id = $1 ORDER BY id ASC`,
     [guildId]
@@ -86,6 +98,7 @@ export async function getAppRoles(guildId) {
 }
 
 export async function deleteAppRole(guildId, roleName) {
+  await initAppTables();
   const res = await pool.query(
     `DELETE FROM app_roles WHERE guild_id = $1 AND role_name = $2`,
     [guildId, roleName]
