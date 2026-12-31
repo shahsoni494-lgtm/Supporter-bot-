@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import pg from 'pg';
 
 const { Pool } = pg;
@@ -26,7 +27,11 @@ pool.on('error', (err) => {
   console.error('[appDb] Unexpected Postgres pool error:', err.code || err.message);
 });
 
+let tablesInitialized = false;
+
 export async function initAppTables() {
+  if (tablesInitialized) return;
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS app_guild_config (
       guild_id TEXT PRIMARY KEY,
@@ -46,6 +51,32 @@ export async function initAppTables() {
       UNIQUE (guild_id, role_name)
     );
   `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_submissions (
+      id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      role_name TEXT NOT NULL,
+      applicant_id TEXT NOT NULL,
+      applicant_tag TEXT NOT NULL,
+      applicant_avatar TEXT,
+      mode TEXT NOT NULL DEFAULT 'channel',
+      channel_id TEXT,
+      questions JSONB NOT NULL DEFAULT '[]'::jsonb,
+      answers JSONB NOT NULL DEFAULT '[]'::jsonb,
+      duration_sec INTEGER NOT NULL DEFAULT 0,
+      joined_at BIGINT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      reason TEXT,
+      reviewed_by TEXT,
+      reviewed_at TIMESTAMPTZ,
+      log_message_id TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  tablesInitialized = true;
 }
 
 export async function setGuildConfig(guildId, staffRoleId, logChannelId) {
@@ -104,4 +135,91 @@ export async function deleteAppRole(guildId, roleName) {
     [guildId, roleName]
   );
   return res.rowCount > 0;
+}
+
+export async function createSubmission(data) {
+  await initAppTables();
+  const id = data.id || crypto.randomBytes(12).toString('hex');
+  const res = await pool.query(
+    `
+      INSERT INTO app_submissions (
+        id, guild_id, role_id, role_name, applicant_id, applicant_tag, applicant_avatar,
+        mode, channel_id, questions, answers, duration_sec, joined_at, status
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,'pending')
+      RETURNING *
+    `,
+    [
+      id,
+      data.guildId,
+      String(data.roleId),
+      data.roleName,
+      data.applicantId,
+      data.applicantTag,
+      data.applicantAvatar || null,
+      data.mode,
+      data.channelId || null,
+      JSON.stringify(data.questions || []),
+      JSON.stringify(data.answers || []),
+      Number(data.durationSec || 0),
+      data.joinedAt || null,
+    ]
+  );
+  return res.rows[0];
+}
+
+export async function setSubmissionLogMessage(id, logMessageId) {
+  await initAppTables();
+  await pool.query(
+    `UPDATE app_submissions SET log_message_id = $2 WHERE id = $1`,
+    [id, logMessageId]
+  );
+}
+
+export async function getSubmissionById(id) {
+  await initAppTables();
+  const res = await pool.query(`SELECT * FROM app_submissions WHERE id = $1`, [id]);
+  return res.rows[0] || null;
+}
+
+export async function updateSubmissionStatus(id, status, reviewedBy, reason = null) {
+  await initAppTables();
+  const res = await pool.query(
+    `
+      UPDATE app_submissions
+      SET status = $2, reviewed_by = $3, reason = $4, reviewed_at = NOW()
+      WHERE id = $1
+      RETURNING *
+    `,
+    [id, status, reviewedBy, reason]
+  );
+  return res.rows[0] || null;
+}
+
+export async function getSubmissionsByStatus(guildId, status, limit = 10) {
+  await initAppTables();
+  const res = await pool.query(
+    `
+      SELECT * FROM app_submissions
+      WHERE guild_id = $1 AND status = $2
+      ORDER BY created_at DESC
+      LIMIT $3
+    `,
+    [guildId, status, limit]
+  );
+  return res.rows;
+}
+
+export async function getUserSubmissionHistory(guildId, applicantId, limit = 10) {
+  await initAppTables();
+  const res = await pool.query(
+    `
+      SELECT * FROM app_submissions
+      WHERE guild_id = $1 AND applicant_id = $2
+      ORDER BY created_at DESC
+      LIMIT $3
+    `,
+    [guildId, applicantId, limit]
+  );
+  return res.rows;
 }
