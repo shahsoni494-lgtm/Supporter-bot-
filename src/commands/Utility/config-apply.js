@@ -1,108 +1,118 @@
-import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } from 'discord.js';
-import { initAppTables, upsertAppRole, getAppRoles, deleteAppRole } from '../../utils/appDb.js';
+import { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
+import { upsertAppRole, deleteAppRole, getAppRoles } from '../utils/appDb.js';
 
 export default {
   data: new SlashCommandBuilder()
     .setName('config-apply')
-    .setDescription('Add, edit, list, or remove application roles and questions')
+    .setDescription('Manage application roles and questions')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
-    .addSubcommand(sub =>
-      sub.setName('add')
-        .setDescription('Add a new role or update its questions')
-        .addStringOption(opt =>
-          opt.setName('role_name')
-            .setDescription('Example: Staff Application')
+    .addSubcommand((sub) =>
+      sub
+        .setName('add')
+        .setDescription('Add or update an application role')
+        .addStringOption((opt) =>
+          opt
+            .setName('role_name')
+            .setDescription('Name of the application shown in the dropdown')
             .setRequired(true)
         )
-        .addStringOption(opt =>
-          opt.setName('questions')
-            .setDescription('Separate each question with | (Example: Age? | Timezone? | Experience?)')
+        .addStringOption((opt) =>
+          opt
+            .setName('description')
+            .setDescription('Short description shown under the role name')
             .setRequired(true)
         )
-        .addStringOption(opt =>
-          opt.setName('description')
-            .setDescription('Short description shown in the dropdown menu')
-            .setRequired(false)
+        .addStringOption((opt) =>
+          opt
+            .setName('emoji')
+            .setDescription('Emoji shown next to the role')
+            .setRequired(true)
         )
-        .addStringOption(opt =>
-          opt.setName('emoji')
-            .setDescription('Emoji for the dropdown menu (Example: 🛡️)')
+        .addStringOption((opt) =>
+          opt
+            .setName('questions')
+            .setDescription('Questions separated by | (e.g. Q1 | Q2 | Q3)')
+            .setRequired(true)
+        )
+        .addRoleOption((opt) =>
+          opt
+            .setName('reward_role')
+            .setDescription('Role to automatically give when accepted')
             .setRequired(false)
         )
     )
-    .addSubcommand(sub =>
-      sub.setName('remove')
+    .addSubcommand((sub) =>
+      sub
+        .setName('remove')
         .setDescription('Remove an application role')
-        .addStringOption(opt =>
-          opt.setName('role_name')
-            .setDescription('Exact role name to remove')
+        .addStringOption((opt) =>
+          opt
+            .setName('role_name')
+            .setDescription('Name of the application role to remove')
             .setRequired(true)
         )
     )
-    .addSubcommand(sub =>
-      sub.setName('list')
-        .setDescription('View all configured application roles and questions')
+    .addSubcommand((sub) =>
+      sub
+        .setName('list')
+        .setDescription('List all configured application roles')
     ),
 
   async execute(interaction) {
-    await interaction.deferReply({ ephemeral: true });
-    await initAppTables();
-
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const sub = interaction.options.getSubcommand();
     const guildId = interaction.guild.id;
 
     if (sub === 'add') {
       const roleName = interaction.options.getString('role_name').trim();
+      const description = interaction.options.getString('description').trim();
+      const emoji = interaction.options.getString('emoji').trim();
       const rawQuestions = interaction.options.getString('questions');
-      const description = interaction.options.getString('description') || `Apply for ${roleName}`;
-      const emoji = interaction.options.getString('emoji') || '📝';
+      const rewardRole = interaction.options.getRole('reward_role');
 
       const questions = rawQuestions
         .split('|')
-        .map(q => q.trim())
+        .map((q) => q.trim())
         .filter(Boolean);
 
-      if (questions.length === 0) {
-        return interaction.editReply({ content: 'Please include at least one question.' });
+      if (!questions.length) {
+        return interaction.editReply('Please provide at least one question separated by `|`.');
       }
 
-      await upsertAppRole(guildId, roleName, description, emoji, questions);
+      await upsertAppRole(
+        guildId,
+        roleName,
+        description,
+        emoji,
+        questions,
+        rewardRole ? rewardRole.id : null
+      );
 
-      return interaction.editReply({
-        content: `Saved **${roleName}** with **${questions.length}** question(s):\n${questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}`
-      });
+      const rewardText = rewardRole ? `\nReward role: ${rewardRole}` : '\nReward role: *None*';
+      return interaction.editReply(
+        `Saved application role **${emoji} ${roleName}** with **${questions.length}** question(s).${rewardText}`
+      );
     }
 
     if (sub === 'remove') {
       const roleName = interaction.options.getString('role_name').trim();
       const deleted = await deleteAppRole(guildId, roleName);
-
-      return interaction.editReply({
-        content: deleted
-          ? `Removed **${roleName}** from this server's applications.`
-          : `Could not find a role named **${roleName}**. Use \`/config-apply list\` to check names.`
-      });
+      if (!deleted) {
+        return interaction.editReply(`No application role named **${roleName}** was found.`);
+      }
+      return interaction.editReply(`Removed application role **${roleName}**.`);
     }
 
     if (sub === 'list') {
       const roles = await getAppRoles(guildId);
-      if (roles.length === 0) {
-        return interaction.editReply({
-          content: 'No application roles set up yet. Use `/config-apply add` to create your first one!'
-        });
+      if (!roles.length) {
+        return interaction.editReply('No application roles configured yet. Use `/config-apply add`.');
       }
-
-      const embed = new EmbedBuilder()
-        .setColor(0x9B59B6)
-        .setTitle('Configured Application Roles')
-        .addFields(
-          roles.map(r => ({
-            name: `${r.emoji} ${r.role_name}`,
-            value: r.questions.map((q, i) => `${i + 1}. ${q}`).join('\n').slice(0, 1024)
-          }))
-        );
-
-      return interaction.editReply({ embeds: [embed] });
+      const lines = roles.map((r, i) => {
+        const reward = r.reward_role_id ? `<@&${r.reward_role_id}>` : '*None*';
+        return `**${i + 1}.** ${r.emoji || '📝'} **${r.role_name}** — ${r.questions?.length || 0} Q(s) • Reward: ${reward}`;
+      });
+      return interaction.editReply(lines.join('\n'));
     }
-  }
+  },
 };
