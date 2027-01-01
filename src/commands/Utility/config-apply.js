@@ -1,5 +1,5 @@
 import { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
-import { upsertAppRole, deleteAppRole, getAppRoles } from '../utils/appDb.js';
+import { upsertAppRole, deleteAppRole, getAppRoles } from '../../utils/appDb.js';
 
 export default {
   data: new SlashCommandBuilder()
