@@ -9,6 +9,7 @@ import {
   TextInputStyle,
   ChannelType,
   PermissionFlagsBits,
+  MessageFlags,
 } from 'discord.js';
 import {
   getAppRoles,
@@ -145,17 +146,37 @@ function buildReviewRows(submissionId, applicantId, disabled = false) {
 async function applyReviewDecision(interaction, submissionId, decision, reason = null) {
   const sub = await getSubmissionById(submissionId);
   if (!sub) {
-    return interaction.reply({ content: 'Submission not found.', ephemeral: true });
+    return interaction.editReply({ content: 'Submission not found.' }).catch(() => {});
   }
 
   const updated = await updateSubmissionStatus(sub.id, decision, interaction.user.id, reason);
   const member = await interaction.guild.members.fetch(sub.applicant_id).catch(() => null);
 
+  let roleAssignedNote = '';
+  if (decision === 'accepted' && member) {
+    const roles = await getAppRoles(interaction.guild.id);
+    const roleData = roles.find((r) => String(r.id) === String(sub.role_id));
+    const targetRole = roleData?.reward_role_id
+      ? interaction.guild.roles.cache.get(roleData.reward_role_id)
+      : interaction.guild.roles.cache.find((r) => r.name.toLowerCase() === sub.role_name.toLowerCase());
+
+    if (targetRole) {
+      try {
+        await member.roles.add(targetRole, `Application ${sub.id} accepted by ${interaction.user.tag}`);
+        roleAssignedNote = `\nRole assigned: ${targetRole}`;
+      } catch {
+        roleAssignedNote = `\n(Could not assign **${targetRole.name}** — make sure the bot's role is above it.)`;
+      }
+    }
+  }
+
   const updatedEmbed = buildSubmissionEmbed(updated, member?.joinedTimestamp || null);
-  await interaction.message.edit({
-    embeds: [updatedEmbed],
-    components: buildReviewRows(sub.id, sub.applicant_id, true),
-  }).catch(() => {});
+  await interaction.message
+    .edit({
+      embeds: [updatedEmbed],
+      components: buildReviewRows(sub.id, sub.applicant_id, true),
+    })
+    .catch(() => {});
 
   if (member) {
     const dmMsg =
@@ -167,9 +188,16 @@ async function applyReviewDecision(interaction, submissionId, decision, reason =
 
   const label = decision === 'accepted' ? 'accepted' : 'declined';
   if (interaction.deferred || interaction.replied) {
-    return interaction.editReply({ content: `Application \`${sub.id}\` marked as **${label}**.` });
+    return interaction
+      .editReply({ content: `Application \`${sub.id}\` marked as **${label}**.${roleAssignedNote}` })
+      .catch(() => {});
   }
-  return interaction.reply({ content: `Application \`${sub.id}\` marked as **${label}**.`, ephemeral: true });
+  return interaction
+    .reply({
+      content: `Application \`${sub.id}\` marked as **${label}**.${roleAssignedNote}`,
+      flags: MessageFlags.Ephemeral,
+    })
+    .catch(() => {});
 }
 
 export default {
@@ -178,7 +206,7 @@ export default {
     if (interaction.isModalSubmit() && interaction.customId.startsWith('app_review_modal:')) {
       const [, decision, submissionId] = interaction.customId.split(':');
       const reason = interaction.fields.getTextInputValue('review_reason')?.trim() || null;
-      await interaction.deferReply({ ephemeral: true });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
       return applyReviewDecision(interaction, submissionId, decision, reason);
     }
 
@@ -202,12 +230,14 @@ export default {
           .setEmoji('✖️')
       );
 
-      return interaction.reply({
-        content:
-          'Where would you like to complete your application?\n*(You can cancel anytime by clicking Cancel or typing `cancel`.)*',
-        components: [row],
-        ephemeral: true,
-      });
+      return interaction
+        .reply({
+          content:
+            'Where would you like to complete your application?\n*(You can cancel anytime by clicking Cancel or typing `cancel`.)*',
+          components: [row],
+          flags: MessageFlags.Ephemeral,
+        })
+        .catch(() => {});
     }
 
     if (!interaction.isButton()) return;
@@ -216,12 +246,12 @@ export default {
       const [action, targetId] = interaction.customId.split(':');
 
       if (action === 'app_review_accept') {
-        await interaction.deferReply({ ephemeral: true });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
         return applyReviewDecision(interaction, targetId, 'accepted', null);
       }
 
       if (action === 'app_review_deny') {
-        await interaction.deferReply({ ephemeral: true });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
         return applyReviewDecision(interaction, targetId, 'declined', null);
       }
 
@@ -239,27 +269,31 @@ export default {
           .setMaxLength(500);
 
         modal.addComponents(new ActionRowBuilder().addComponents(input));
-        return interaction.showModal(modal);
+        return interaction.showModal(modal).catch(() => {});
       }
 
       if (action === 'app_review_history') {
         const history = await getUserSubmissionHistory(interaction.guild.id, targetId, 10);
         if (!history.length) {
-          return interaction.reply({ content: 'No previous applications found for this user.', ephemeral: true });
+          return interaction
+            .reply({ content: 'No previous applications found for this user.', flags: MessageFlags.Ephemeral })
+            .catch(() => {});
         }
         const lines = history.map((h, i) => {
           const ts = Math.floor(new Date(h.created_at).getTime() / 1000);
           return `**${i + 1}.** ${h.role_name} — **${h.status.toUpperCase()}** (<t:${ts}:R>) \`${h.id}\``;
         });
-        return interaction.reply({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(0x5865f2)
-              .setTitle('Application History')
-              .setDescription(lines.join('\n')),
-          ],
-          ephemeral: true,
-        });
+        return interaction
+          .reply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(0x5865f2)
+                .setTitle('Application History')
+                .setDescription(lines.join('\n')),
+            ],
+            flags: MessageFlags.Ephemeral,
+          })
+          .catch(() => {});
       }
 
       if (action === 'app_review_ticket') {
@@ -307,8 +341,12 @@ export default {
           type: ChannelType.GuildText,
           permissionOverwrites: overwrites,
         });
-        await ticketChannel.send(`<@${targetId}> <@${interaction.user.id}> Staff opened a follow-up ticket regarding your application.`);
-        return interaction.reply({ content: `Opened ticket: ${ticketChannel}`, ephemeral: true });
+        await ticketChannel.send(
+          `<@${targetId}> <@${interaction.user.id}> Staff opened a follow-up ticket regarding your application.`
+        );
+        return interaction
+          .reply({ content: `Opened ticket: ${ticketChannel}`, flags: MessageFlags.Ephemeral })
+          .catch(() => {});
       }
     }
 
@@ -324,32 +362,43 @@ export default {
 
       if (session?.mode === 'channel' && session.channelId) {
         const ch = guild?.channels.cache.get(session.channelId);
-        await interaction.reply({ content: 'Application cancelled. Deleting this channel in 5 seconds...', ephemeral: true });
+        await interaction
+          .reply({
+            content: 'Application cancelled. Deleting this channel in 5 seconds...',
+            flags: MessageFlags.Ephemeral,
+          })
+          .catch(() => {});
         if (ch) setTimeout(() => ch.delete().catch(() => {}), 5000);
         return;
       }
 
       return interaction
         .update({ content: 'Application cancelled.', components: [] })
-        .catch(() => interaction.reply({ content: 'Application cancelled.', ephemeral: true }));
+        .catch(() =>
+          interaction.reply({ content: 'Application cancelled.', flags: MessageFlags.Ephemeral }).catch(() => {})
+        );
     }
 
     if (activeApps.has(userId)) {
-      return interaction.reply({
-        content: 'You already have an active application! Type `cancel` or use the Cancel button first.',
-        ephemeral: true,
-      });
+      return interaction
+        .reply({
+          content: 'You already have an active application! Type `cancel` or use the Cancel button first.',
+          flags: MessageFlags.Ephemeral,
+        })
+        .catch(() => {});
     }
 
-    await interaction.deferUpdate();
+    await interaction.deferUpdate().catch(() => {});
     const roles = await getAppRoles(guild.id);
     const roleData = roles.find((r) => String(r.id) === String(roleId));
 
     if (!roleData || !roleData.questions?.length) {
-      return interaction.editReply({
-        content: 'That application role or its questions could not be found.',
-        components: [],
-      });
+      return interaction
+        .editReply({
+          content: 'That application role or its questions could not be found.',
+          components: [],
+        })
+        .catch(() => {});
     }
 
     const config = await getGuildConfig(guild.id);
@@ -390,14 +439,18 @@ export default {
           components: [cancelRow],
         });
 
-        await interaction.editReply({ content: 'Check your **DMs** to start your application!', components: [] });
+        await interaction
+          .editReply({ content: 'Check your **DMs** to start your application!', components: [] })
+          .catch(() => {});
         listenForAnswers(interaction, dm, session);
       } catch {
         activeApps.delete(userId);
-        return interaction.editReply({
-          content: "I couldn't DM you (your DMs might be closed). Pick **Private Channel** instead!",
-          components: [],
-        });
+        return interaction
+          .editReply({
+            content: "I couldn't DM you (your DMs might be closed). Pick **Private Channel** instead!",
+            components: [],
+          })
+          .catch(() => {});
       }
       return;
     }
@@ -466,10 +519,12 @@ export default {
         components: [cancelRow],
       });
 
-      await interaction.editReply({
-        content: `Your private application channel is ready: ${appChannel}`,
-        components: [],
-      });
+      await interaction
+        .editReply({
+          content: `Your private application channel is ready: ${appChannel}`,
+          components: [],
+        })
+        .catch(() => {});
 
       listenForAnswers(interaction, appChannel, session);
     }
@@ -533,31 +588,3 @@ function listenForAnswers(interaction, targetChannel, session) {
     if (active.logChannelId) {
       const logChannel = interaction.guild.channels.cache.get(active.logChannelId);
       if (logChannel) {
-        const sent = await logChannel.send({
-          embeds: [buildSubmissionEmbed(sub, active.joinedAt)],
-          components: buildReviewRows(sub.id, interaction.user.id, false),
-        });
-        await setSubmissionLogMessage(sub.id, sent.id);
-      }
-    }
-
-    await targetChannel.send('Your application has been submitted! Thank you.');
-    if (session.mode === 'channel') {
-      setTimeout(() => targetChannel.delete().catch(() => {}), 5000);
-    }
-  });
-
-  collector.on('end', (_, reason) => {
-    if (reason === 'time' && activeApps.has(userId)) {
-      activeApps.delete(userId);
-      targetChannel.send('Application timed out due to inactivity.').catch(() => {});
-      if (session.mode === 'channel') {
-        setTimeout(() => targetChannel.delete().catch(() => {}), 5000);
-      }
-    }
-  });
-}
-
-export async function handleApplicationMessage() {
-  // Handled by per-application message collectors inside applicationSystem.js
-}
