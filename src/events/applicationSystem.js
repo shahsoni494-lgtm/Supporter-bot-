@@ -585,6 +585,6 @@ function listenForAnswers(interaction, targetChannel, session) {
       joinedAt: active.joinedAt,
     });
 
-    if (active.logChannelId) {
+    if (active.logChannelId && interaction.guild) {
       const logChannel = interaction.guild.channels.cache.get(active.logChannelId);
-      if (logChannel) {
+   
