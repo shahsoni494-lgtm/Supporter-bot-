@@ -1,5 +1,4 @@
 import {
-  Events,
   EmbedBuilder,
   ActionRowBuilder,
   ButtonBuilder,
@@ -200,8 +199,8 @@ async function applyReviewDecision(interaction, submissionId, decision, reason =
     .catch(() => {});
 }
 
+// No `name`: interactionCreate.js calls this, so the event loader must not register it too.
 export default {
-  name: Events.InteractionCreate,
   async execute(interaction) {
     if (interaction.isModalSubmit() && interaction.customId.startsWith('app_review_modal:')) {
       const [, decision, submissionId] = interaction.customId.split(':');
@@ -587,4 +586,32 @@ function listenForAnswers(interaction, targetChannel, session) {
 
     if (active.logChannelId && interaction.guild) {
       const logChannel = interaction.guild.channels.cache.get(active.logChannelId);
-   
+      if (logChannel) {
+        const sent = await logChannel.send({
+          embeds: [buildSubmissionEmbed(sub, active.joinedAt)],
+          components: buildReviewRows(sub.id, interaction.user.id, false),
+        });
+        await setSubmissionLogMessage(sub.id, sent.id);
+      }
+    }
+
+    await targetChannel.send('Your application has been submitted! Thank you.');
+    if (session.mode === 'channel') {
+      setTimeout(() => targetChannel.delete().catch(() => {}), 5000);
+    }
+  });
+
+  collector.on('end', (_, reason) => {
+    if (reason === 'time' && activeApps.has(userId)) {
+      activeApps.delete(userId);
+      targetChannel.send('Application timed out due to inactivity.').catch(() => {});
+      if (session.mode === 'channel') {
+        setTimeout(() => targetChannel.delete().catch(() => {}), 5000);
+      }
+    }
+  });
+}
+
+export async function handleApplicationMessage() {
+  // Handled by per-application message collectors inside applicationSystem.js
+}
